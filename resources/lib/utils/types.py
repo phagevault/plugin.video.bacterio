@@ -1,6 +1,10 @@
 from enum import Enum
 from typing import Callable, Protocol
-from typing_extensions import NotRequired, TypedDict
+
+from typing_extensions import Any, NotRequired, TypedDict
+from xbmcgui import ListItem
+
+from menu_items.menu_item import MenuItem
 
 
 class ItemType(Enum):
@@ -9,8 +13,6 @@ class ItemType(Enum):
 
 
 class MovieScrapePayload(TypedDict):
-    """Sent to a ScraperBackend's `scrape()` when searching for a movie."""
-
     title: str
     year: str
     imdb: str
@@ -18,12 +20,6 @@ class MovieScrapePayload(TypedDict):
 
 
 class EpisodeScrapePayload(TypedDict):
-    """Sent to a ScraperBackend's `scrape()` when searching for an episode.
-
-    The same payload covers both single-episode and season/show-pack results -
-    a backend decides internally whether and how to search packs.
-    """
-
     tvshowtitle: str
     title: str
     year: str
@@ -36,9 +32,7 @@ class EpisodeScrapePayload(TypedDict):
 ScrapePayload = MovieScrapePayload | EpisodeScrapePayload
 
 
-class SourceResult(TypedDict):
-    """A single normalized torrent/magnet candidate returned by a ScraperBackend."""
-
+class ScrapeResult(TypedDict):
     provider: str
     source: str
     hash: str
@@ -55,29 +49,22 @@ class SourceResult(TypedDict):
     episode_end: NotRequired[int]
     last_season: NotRequired[int]  # show pack: last season included
 
+class Source(ScrapeResult):
+    cached: bool
 
 class ScraperBackend(Protocol):
-    """A pluggable source of torrent/magnet candidates.
-
-    Add a new backend by implementing this shape and appending an instance to
-    the registry in `services/scraper.py` - nothing else needs to change.
-    See docs/adr/0001-scraper-backend-interface.md.
-    """
-
     def is_available(self) -> bool:
-        """Whether this backend's dependencies are installed and usable right now."""
         ...
 
     def scrape(
         self,
         payload: ScrapePayload,
         timeout: int,
-        on_result: Callable[[SourceResult], None] | None = None,
-    ) -> list[SourceResult]:
-        """Search for sources matching *payload*, waiting at most *timeout* seconds.
-
-        If given, *on_result* is called for each source as soon as it's found,
-        so callers can report live progress instead of waiting for the full batch.
-        """
+        on_result: Callable[[ScrapeResult], None] | None = None,
+    ) -> list[ScrapeResult]:
         ...
 
+class PlayItem(TypedDict):
+    meta_data: dict[str, Any]
+    list_item: ListItem
+    sources: list[Source]

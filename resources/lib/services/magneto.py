@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 import xbmcaddon
 
-from utils.types import ScrapePayload, SourceResult
+from utils.types import ScrapePayload, ScrapeResult
 from utils.logger import err
 
 _ADDON_ID = "script.module.magneto"
@@ -59,12 +59,12 @@ def _extract_hash(raw: dict[str, Any]) -> str:
     return ""
 
 
-def _normalize(raw: dict[str, Any]) -> SourceResult | None:
+def _normalize(raw: dict[str, Any]) -> ScrapeResult | None:
     h = _extract_hash(raw)
     if not h:
         return None
 
-    result: SourceResult = {
+    result: ScrapeResult = {
         "provider": raw.get("provider", ""),
         "source": raw.get("source", "torrent"),
         "hash": h,
@@ -96,8 +96,8 @@ class Magneto:
         self,
         payload: ScrapePayload,
         timeout: int,
-        on_result: Callable[[SourceResult], None] | None = None,
-    ) -> list[SourceResult]:
+        on_result: Callable[[ScrapeResult], None] | None = None,
+    ) -> list[ScrapeResult]:
         """Query every enabled provider concurrently and return normalized results.
 
         Episode payloads also trigger each pack-capable provider's season-pack
@@ -117,7 +117,7 @@ class Magneto:
             err(str(e), "scrape")
             return []
 
-        normalized: list[SourceResult] = []
+        normalized: list[ScrapeResult] = []
         lock = Lock()
 
         def _run(name: str, fn: _ProviderCall, host_dict: list[Any]) -> None:

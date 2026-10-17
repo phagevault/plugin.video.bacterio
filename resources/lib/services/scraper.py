@@ -1,17 +1,10 @@
-"""Scraper backend registry.
-
-To add a new backend: implement `ScraperBackend` and append an instance to
-`BACKENDS`. Nothing else in the codebase needs to change - `player.py` only
-ever talks to this module. See docs/adr/0001-scraper-backend-interface.md.
-"""
-
 import time
 from threading import Lock, Thread
 from typing import Callable
 
 from services.magneto import Magneto
-from utils.types import ScrapePayload, ScraperBackend, SourceResult
 from utils.logger import err
+from utils.types import ScrapePayload, ScraperBackend, ScrapeResult
 
 _SCRAPE_TIMEOUT = 20
 
@@ -21,17 +14,13 @@ BACKENDS: list[ScraperBackend] = [Magneto()]
 def scrape(
     payload: ScrapePayload,
     timeout: int = _SCRAPE_TIMEOUT,
-    on_result: Callable[[SourceResult], None] | None = None,
-) -> list[SourceResult]:
-    """Query every available backend concurrently and return their combined results.
-
-    If given, *on_result* is called for each source as soon as any backend finds it.
-    """
+    on_result: Callable[[ScrapeResult], None] | None = None,
+) -> list[ScrapeResult]:
     active = [b for b in BACKENDS if b.is_available()]
     if not active:
         return []
 
-    results: list[SourceResult] = []
+    results: list[ScrapeResult] = []
     lock = Lock()
 
     def _run(backend: ScraperBackend) -> None:

@@ -58,6 +58,8 @@ def _find_next(
         err(f"find_next_error {e}")
         return None
 
+def auto_scrape():
+
 
 def _build_episode(
     episode_details: dict[str, Any], show_details: dict[str, Any]

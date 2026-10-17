@@ -1,8 +1,8 @@
 import sys
-import xbmcaddon
 
+import xbmcaddon
 from utils.logger import debug
-from utils.router import route, dispatch
+from utils.router import dispatch, route
 
 HANDLE = int(sys.argv[1])
 
@@ -51,14 +51,18 @@ def _play(
         f"Called with type={type} id={id} season={season} ep={episode} handle={HANDLE}",
         "play",
     )
-    from services.player import resolve_and_play
+    from services.player import PlayerSvc
 
-    resolve_and_play(
+    play_item = PlayerSvc.scrape(
         item_type=type,
         tmdb_id=id,
-        handle=HANDLE,
         season=season,
-        episode=episode,
+        episode=episode
+    )
+
+    PlayerSvc.play(
+        play_item,
+        handle=HANDLE,
     )
 
 
@@ -69,7 +73,35 @@ def _play_select(
     season: str = "",
     episode: str = "",
 ) -> None:
-    from services.player import resolve_and_play
+    from services.player import PlayerSvc
+
+    play_item = PlayerSvc.scrape(
+        item_type=type,
+        tmdb_id=id,
+        season=season,
+        episode=episode
+    )
+
+    labels: list[str] = []
+    for s in play_item.get("sources"):
+        tag = "[Cached] " if s.get("cached") else ""
+        package = s.get("package")
+        if package == "show":
+            tag += "[Show Pack] "
+        elif package == "season":
+            tag += "[Pack] "
+        quality = s.get("quality", "?")
+        size = s.get("size")
+        size_str = f"  {size:.1f} GB"
+        seeders = s.get("seeders")
+        seed_str = f"  Seeders: {seeders}" if not s.get("cached") else ""
+        name = (s.get("name") or "")[:55]
+        labels.append(f"{quality}{size_str}{seed_str}  {name} - {tag}")
+
+    idx = xbmcgui.Dialog().select(f"Sources - {title}", list(labels))
+    if idx < 0:
+        return None
+    return sources[idx]
 
     resolve_and_play(
         item_type=type,

@@ -1,11 +1,10 @@
 from typing import Any
+
 import xbmc
 import xbmcgui
-
+from menu_items.menu_item import MenuItem
 from services.tmdb import Tmdb
 from utils.router import url
-
-from menu_items.menu_item import MenuItem
 
 
 class EpisodeItem(MenuItem):
@@ -115,5 +114,3 @@ class EpisodeItem(MenuItem):
                 ("Select Source", f"PlayMedia({ss})"),
             ]
         )
-
-

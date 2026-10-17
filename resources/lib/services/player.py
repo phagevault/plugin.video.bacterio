@@ -6,6 +6,7 @@ import xbmc
 import xbmcgui
 import xbmcplugin
 from menu_items.episode import EpisodeItem
+from menu_items.menu_item import MenuItem
 from menu_items.movie import MovieItem
 from services import scraper
 from services.tmdb import Tmdb
@@ -16,8 +17,10 @@ from utils.notifications import error
 from utils.types import (
     EpisodeScrapePayload,
     MovieScrapePayload,
+    PlayItem,
     ScrapePayload,
-    SourceResult,
+    ScrapeResult,
+    Source,
 )
 
 _SCRAPE_TIMEOUT = 20
@@ -50,366 +53,293 @@ def _tb_ok() -> bool:
     return TorBox.is_enabled and TorBox.is_authenticated
 
 
-def _sort_sources(sources: list[SourceResult], cached: set[str]) -> list[SourceResult]:
-    quality_pref = get_setting("playback.preferred_quality")
-    return sorted(
-        sources,
-        key=lambda s: (
-            0 if s.get("hash", "").lower() in cached else 1,
-            -float(s.get("size", 0)),
-            _QUALITY_RANK.get(
-                "PREFERRED"
-                if s.get("quality", "SD") == quality_pref
-                else s.get("quality", "SD"),
-                9,
+class Player:
+    progress: xbmcgui.DialogProgress
+
+    def __init__(self):
+        self.progress = xbmcgui.DialogProgress()
+
+    def _sort_sources(
+        self, sources: set[Source]) -> list[Source]:
+        quality_pref = get_setting("playback.preferred_quality")
+        return sorted(
+            sources,
+            key=lambda s: (
+                0 if s.get("cached", "") else 1,
+                -float(s.get("size", 0)),
+                _QUALITY_RANK.get(
+                    "PREFERRED"
+                    if s.get("quality", "SD") == quality_pref
+                    else s.get("quality", "SD"),
+                    9,
+                ),
+                -int(s.get("seeders") or 0),
             ),
-            -int(s.get("seeders") or 0),
-        ),
-    )
+        )
 
-
-def _add_to_torbox(
-    progress: xbmcgui.DialogProgress,
-    magnet: str,
-    title: str,
-    season: int | None = None,
-    episode: int | None = None,
-    is_cached: bool = False,
-) -> str:
-    debug(f"{title}, {season}x{episode} cached:{is_cached}", "_add_to_torbox")
-
-    try:
-        result = TorBox.add(magnet, is_cached)
-        debug(f"{result}", "add_magnet")
-        if not result.get("success"):
-            warn(f"TorBox add_magnet failed: {result}", "_add_to_torbox")
-            warn(f"{magnet}", "_add_to_torbox")
-            return ""
-
-        data = result.get("data")
-        if data is None:
-            return ""
-
-        torrent_id: int = data.get("torrent_id")
-        if not torrent_id:
-            return ""
-
-        status_data: dict[str, Any] = {}
-        deadline = time.monotonic() + _TB_DOWNLOAD_WAIT
-        while time.monotonic() < deadline:
-            xbmc.sleep(_POLL_INTERVAL)
-            if progress.iscanceled():
-                progress.close()
-                return "Cancel"
-            torrent_status = TorBox.get_torrent_status(torrent_id)
-            debug(f"{torrent_status}", "wait_for_download")
-            status_data = torrent_status.get("data", {})
-            state: str = status_data.get("download_state", "")
-            pct = int(float(status_data.get("progress", 0)) * 100)
-            progress.update(pct, f"TorBox: {state}")
-            if state in _TB_ERROR_STATES:
-                warn(f"TorBox error state: {state}", "_add_to_torbox")
+    def _add_to_torbox(
+        self,
+        magnet: str,
+        season: int | None = None,
+        episode: int | None = None,
+        is_cached: bool = False,
+    ) -> str:
+        try:
+            result = TorBox.add(magnet, is_cached)
+            debug(f"{result}", "add_magnet")
+            if not result.get("success"):
+                warn(f"TorBox add_magnet failed: {result}", "_add_to_torbox")
+                warn(f"{magnet}", "_add_to_torbox")
                 return ""
-            if state in ("cached", "completed", "uploading", "seeding"):
-                break
+
+            data = result.get("data")
+            if data is None:
+                return ""
+
+            torrent_id: int = data.get("torrent_id")
+            if not torrent_id:
+                return ""
+
+            status_data: dict[str, Any] = {}
+            deadline = time.monotonic() + _TB_DOWNLOAD_WAIT
+            while time.monotonic() < deadline:
+                xbmc.sleep(_POLL_INTERVAL)
+                if self.progress.iscanceled():
+                    self.progress.close()
+                    return "Cancel"
+                torrent_status = TorBox.get_torrent_status(torrent_id)
+                debug(f"{torrent_status}", "wait_for_download")
+                status_data = torrent_status.get("data", {})
+                state: str = status_data.get("download_state", "")
+                pct = int(float(status_data.get("progress", 0)) * 100)
+                self.progress.update(pct, f"TorBox: {state}")
+                if state in _TB_ERROR_STATES:
+                    warn(f"TorBox error state: {state}", "_add_to_torbox")
+                    return ""
+                if state in ("cached", "completed", "uploading", "seeding"):
+                    break
+            else:
+                warn("TorBox timed out", "_add_to_torbox")
+                return ""
+
+            files: list[dict[str, Any]] = status_data.get("files") or []
+            target = TorBox.pick_video_file(files, season=season, episode=episode)
+            if not target:
+                warn("Target not found", "target")
+                return ""
+
+            file_id: int | None = target.get("id")
+            if file_id is None:
+                warn("FileId not found", "file_id")
+                warn(f"{target}", "file_id")
+                return ""
+
+            dl_result = TorBox.request_download(torrent_id, file_id)
+            if not dl_result.get("success"):
+                warn(f"{dl_result.get('error')}", "dl_result")
+                return ""
+            url = dl_result.get("data", "")
+            return url if isinstance(url, str) else ""
+
+        except Exception as e:
+            err(str(e), "_add_to_torbox")
+            return ""
+
+    def _tag_playing(
+        self, item_type: str, tmdb_id: str, season: str, episode: str
+    ) -> None:
+        debug(
+            f"type={item_type} id={tmdb_id} season={season} ep={episode}",
+            "_tag_playing",
+        )
+        win = xbmcgui.Window(10000)
+        win.setProperty("bacterio.type", item_type)
+        win.setProperty("bacterio.tmdb_id", tmdb_id)
+        win.setProperty("bacterio.season", season)
+        win.setProperty("bacterio.episode", episode)
+
+
+    def _build_play_item(
+        self, item_type: str, tmdb_id: str, season: str, episode: str
+    ) -> MenuItem:
+        if item_type == "episode":
+            show_details = Tmdb.tv_show_details(int(tmdb_id))
+            season_details = Tmdb.tv_season(int(tmdb_id), int(season))
+            return EpisodeItem(int(episode), season_details, show_details)
         else:
-            warn("TorBox timed out", "_add_to_torbox")
-            return ""
+            details = Tmdb.movie_rich_details(int(tmdb_id))
+            return MovieItem(details)
 
-        files: list[dict[str, Any]] = status_data.get("files") or []
-        target = TorBox.pick_video_file(files, season=season, episode=episode)
-        if not target:
-            warn("Target not found", "target")
-            return ""
+    def _build_payload(
+        self, title: str, year: str, id: str, item_type: str, season: str, episode: str
+    ) -> ScrapePayload:
+        """Build the payload Magneto's providers expect for a scrape() call."""
+        if item_type == "episode":
+            return EpisodeScrapePayload(
+                tvshowtitle=title,
+                title=title,
+                year=year,
+                imdb=id,
+                season=int(season),
+                episode=int(episode),
+                aliases=[],
+            )
+        return MovieScrapePayload(title=title, year=year, imdb=id, aliases=[])
 
-        file_id: int | None = target.get("id")
-        if file_id is None:
-            warn("FileId not found", "file_id")
-            warn(f"{target}", "file_id")
-            return ""
+    def get_sources(
+        self,
+        payload: ScrapePayload,
+        timeout: int = _SCRAPE_TIMEOUT,
+    ) -> list[Source]:
+        use_tb = _tb_ok()
+        if not use_tb:
+            error("No debrid service configured. Add TorBox in Settings.")
+            return []
 
-        dl_result = TorBox.request_download(torrent_id, file_id)
-        if not dl_result.get("success"):
-            warn(f"{dl_result.get('error')}", "dl_result")
-            return ""
-        url = dl_result.get("data", "")
-        return url if isinstance(url, str) else ""
-
-    except Exception as e:
-        err(str(e), "_add_to_torbox")
-        return ""
-
-
-def _tag_playing(item_type: str, tmdb_id: str, season: str, episode: str) -> None:
-    debug(f"type={item_type} id={tmdb_id} season={season} ep={episode}", "_tag_playing")
-    win = xbmcgui.Window(10000)
-    win.setProperty("bacterio.type", item_type)
-    win.setProperty("bacterio.tmdb_id", tmdb_id)
-    win.setProperty("bacterio.season", season)
-    win.setProperty("bacterio.episode", episode)
-
-
-# ── Scraping ───────────────────────────────────────────────────────────────
-
-
-class _TitleInfo(NamedTuple):
-    title: str
-    year: str
-    imdb_id: str
-
-
-def _build_play_item(
-    item_type: str, tmdb_id: str, season: str, episode: str
-) -> tuple[xbmcgui.ListItem, _TitleInfo]:
-    """Rebuild the same ListItem the listing built, from the same TMDB calls.
-
-    Since this hits the same cached TMDB responses the listing just fetched,
-    it avoids both a second network round trip and hand-rolled field copying.
-    """
-    if item_type == "episode":
-        show_details = Tmdb.tv_show_details(int(tmdb_id))
-        season_details = Tmdb.tv_season(int(tmdb_id), int(season))
-        item = EpisodeItem(int(episode), season_details, show_details)
-        ext: dict[str, Any] = show_details.get("external_ids") or {}
-        title = show_details.get("name", "")
-        year = (show_details.get("first_air_date") or "")[:4]
-        imdb_id = str(ext.get("imdb_id") or "")
-    else:
-        details = Tmdb.movie_rich_details(int(tmdb_id))
-        item = MovieItem(details)
-        ext = details.get("external_ids") or {}
-        title = details.get("title", "")
-        year = (details.get("release_date") or "")[:4]
-        imdb_id = str(ext.get("imdb_id") or details.get("imdb_id") or "")
-    return item.listItem, _TitleInfo(title=title, year=year, imdb_id=imdb_id)
-
-
-def _build_payload(
-    meta: _TitleInfo, item_type: str, season: str, episode: str
-) -> ScrapePayload:
-    """Build the payload Magneto's providers expect for a scrape() call."""
-    if item_type == "episode":
-        return EpisodeScrapePayload(
-            tvshowtitle=meta.title,
-            title=meta.title,
-            year=meta.year,
-            imdb=meta.imdb_id,
-            season=int(season),
-            episode=int(episode),
-            aliases=[],
+        results: list[ScrapeResult] = []
+        scrape_thread = Thread(
+            target=lambda: scraper.scrape(payload, timeout, on_result=results.append),
+            daemon=True,
         )
-    return MovieScrapePayload(
-        title=meta.title, year=meta.year, imdb=meta.imdb_id, aliases=[]
-    )
+        scrape_thread.start()
 
+        start = time.monotonic()
+        while scrape_thread.is_alive():
+            elapsed = time.monotonic() - start
+            pct = min(int((elapsed / timeout) * 100), 99)
+            self.progress.update(pct, f"Found {len(results)} sources…")
+            if self.progress.iscanceled():
+                raise ScrapeCancelled()
+            xbmc.sleep(300)
 
-def get_sources(
-    payload: ScrapePayload,
-    progress: xbmcgui.DialogProgress,
-    timeout: int = _SCRAPE_TIMEOUT,
-) -> list[SourceResult]:
-    """Run the Magneto scrape in a background thread while driving *progress*.
+        self.progress.update(100)
 
-    Raises ScrapeCancelled if the user cancels before the scrape completes.
-    """
-    sources: list[SourceResult] = []
-    scrape_thread = Thread(
-        target=lambda: scraper.scrape(payload, timeout, on_result=sources.append),
-        daemon=True,
-    )
-    scrape_thread.start()
+        sources = self._check_availability(results)
+        return self._sort_sources(sources)
 
-    start = time.monotonic()
-    while scrape_thread.is_alive():
-        elapsed = time.monotonic() - start
-        pct = min(int((elapsed / timeout) * 100), 99)
-        progress.update(pct, f"Found {len(sources)} sources…")
-        if progress.iscanceled():
-            raise ScrapeCancelled()
-        xbmc.sleep(300)
+    def _check_availability(self, results: list[ScrapeResult]) -> set[Source]:
+        hashes = list({s["hash"] for s in results})
+        source_list: set[Source] = set()
+        try:
+            cached = TorBox.check_instant_availability(hashes)
+            for result in results:
+                source: Source = {
+                    "provider": result.get("provider", ""),
+                    "source": result.get("source", "torrent"),
+                    "hash": result.get("hash"),
+                    "url": result.get("url"),
+                    "name": result.get("name"),
+                    "quality": result.get("quality"),
+                    "language": result.get("language"),
+                    "seeders": result.get("seeders"),
+                    "size": result.get("size"),
+                    "debridonly": result.get("debridonly"),
+                    "cached":  result.get("hash") in cached
+                }
+                source_list.add(source)
 
-    progress.update(100)
-    return sources
+        except Exception as e:
+            err(str(e), "_check_availability")
 
+        return source_list
 
-def _check_availability(hashes: list[str], use_tb: bool) -> set[str]:
-    if not use_tb:
-        return set()
-    try:
-        return TorBox.check_instant_availability(hashes)
-    except Exception as e:
-        err(str(e), "_check_availability")
-        return set()
+    def _select_source(
+        self,
+        sources: list[ScrapeResult],
+        cached: set[str],
+        title: str = "",
+    ) -> ScrapeResult | None:
+        labels: list[str] = []
+        for s in sources:
+            h = s.get("hash", "").lower()
+            is_cached = h in cached
+            tag = "[Cached] " if is_cached else ""
+            package = s.get("package")
+            if package == "show":
+                tag += "[Show Pack] "
+            elif package == "season":
+                tag += "[Pack] "
+            quality = s.get("quality", "?")
+            size = s.get("size")
+            size_str = f"  {size:.1f} GB"
+            seeders = s.get("seeders")
+            seed_str = f"  Seeders: {seeders}" if seeders and not is_cached else ""
+            name = (s.get("name") or "")[:55]
+            labels.append(f"{quality}{size_str}{seed_str}  {name} - {tag}")
 
+        idx = xbmcgui.Dialog().select(f"Sources - {title}", list(labels))
+        if idx < 0:
+            return None
+        return sources[idx]
 
-# ── Playback ─────────────────────────────────────────────────────────────────
+    def scrape(
+        self,
+        item_type: str,
+        tmdb_id: str,
+        season: str = "",
+        episode: str = "",
+    ) -> PlayItem:
+        item = self._build_play_item(item_type, tmdb_id, season, episode)
+        tag = item.listItem.getVideoInfoTag()
+        title = tag.getTitle()
+        year = tag.getFirstAired()[:4]
+        id = tag.getIMDBNumber()
+        self.progress.create("Bacterio", f"Searching - {title}…")
+        payload = self._build_payload(title, year, id, item_type, season, episode)
+        sources = []
+        try:
+            sources = self.get_sources(payload)
+        except ScrapeCancelled:
+            error("Cancelled.")
 
-_TryOutcome = Literal["played", "cancelled", "exhausted"]
+        if not sources:
+            error(f"No sources found for {title}.")
 
+        play_item: PlayItem = {
+            "sources": sources,
+            "meta_data": {
+                "item_type": item_type
+            },
+            "list_item": item.listItem
+        }
+        return play_item
 
-def _try_sources(
-    ordered: list[SourceResult],
-    cached: set[str],
-    item_type: str,
-    tmdb_id: str,
-    handle: int,
-    season: str,
-    episode: str,
-    title: str,
-    progress: xbmcgui.DialogProgress,
-    listItem: xbmcgui.ListItem,
-) -> _TryOutcome:
-    """Try each source in order, falling back to the next on failure."""
-    ep_season = int(season) if season else None
-    ep_episode = int(episode) if episode else None
+    def play(
+        self,
+        item: PlayItem,
+        handle: int,
+    ):
+        meta_data = item.get("meta_data")
+        list_item = item.get("list_item")
+        season = meta_data.get("season", "")
+        episode = meta_data.get("episode", "")
+        item_type = meta_data.get("item_type", "")
+        tmdb_id = meta_data.get("tmdb_id", "")
+        sources = item.get("sources")
+        for i, src in enumerate(sources):
+            self.progress.update(0, f"Trying source {i + 1}/{len(sources)}\n{src['name']}")
+            magnet = src["url"]
+            debug(str(src), "try_source")
 
-    for i, src in enumerate(ordered):
-        progress.update(0, f"Trying source {i + 1}/{len(ordered)}\n{src['name']}")
-        h = src["hash"]
-        magnet = src["url"]
-        debug(str(src), "try_source")
+            direct_url = self._add_to_torbox(
+                magnet,
+                season=season,
+                episode=episode,
+                is_cached=src["cached"],
+            )
+            if direct_url and direct_url != "Cancel":
+                self._tag_playing(item_type, tmdb_id, season, episode)
+                list_item.setPath(direct_url)
+                list_item.setContentLookup(False)
+                self.progress.update(100, "Success.\nOpening...")
+                debug(direct_url, "play_url")
+                xbmcplugin.setResolvedUrl(handle, True, list_item)
+                self.progress.close()
+            if direct_url == "Cancel":
+                self.progress.close()
+                error("Cancelled.")
+            self.progress.close()
 
-        is_cached = h in cached
+        error(f"All {len(sources)} sources failed.")
 
-        direct_url = _add_to_torbox(
-            progress,
-            magnet,
-            title,
-            season=ep_season,
-            episode=ep_episode,
-            is_cached=is_cached,
-        )
-        if direct_url and direct_url != "Cancel":
-            _tag_playing(item_type, tmdb_id, season, episode)
-            listItem.setPath(direct_url)
-            listItem.setContentLookup(False)
-            progress.update(100, "Success.\nOpening...")
-            progress.close()
-            debug(direct_url, "play_url")
-            xbmcplugin.setResolvedUrl(handle, True, listItem)
-            return "played"
-        if direct_url == "Cancel":
-            progress.close()
-            return "cancelled"
-        progress.close()
-
-    return "exhausted"
-
-
-# ── Public API ────────────────────────────────────────────────────────────────
-
-
-def resolve_and_play(
-    item_type: str,
-    tmdb_id: str,
-    handle: int,
-    season: str = "",
-    episode: str = "",
-    force_select: bool = False,
-):
-    def _fail(msg: str):
-        err(msg, "resolve_and_play")
-        error(msg)
-        xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
-
-    use_tb = _tb_ok()
-    debug(
-        f"use_tb={use_tb} type={item_type} id={tmdb_id} s={season} e={episode}",
-        "resolve_and_play",
-    )
-    if not use_tb:
-        _fail("No debrid service configured. Add TorBox in Settings.")
-        return
-
-    try:
-        listItem, meta = _build_play_item(item_type, tmdb_id, season, episode)
-    except Exception as e:
-        err(str(e), "resolve_and_play/tmdb")
-        _fail("Could not fetch metadata from TMDB.")
-        return
-
-    debug(
-        f"title={meta.title!r} year={meta.year} imdb={meta.imdb_id}", "resolve_and_play"
-    )
-    if not meta.imdb_id:
-        _fail("No IMDB ID found for this title.")
-        return
-
-    payload = _build_payload(meta, item_type, season, episode)
-
-    progress = xbmcgui.DialogProgress()
-    progress.create("Bacterio", f"Searching - {meta.title}…")
-
-    try:
-        sources = get_sources(payload, progress)
-    except ScrapeCancelled:
-        progress.close()
-        _fail("Cancelled.")
-        return
-
-    if not sources:
-        progress.close()
-        _fail(f"No sources found for {meta.title}.")
-        return
-
-    hashes = list({s["hash"] for s in sources})
-    cached = _check_availability(hashes, use_tb)
-
-    sorted_src = _sort_sources(sources, cached)
-    auto_play = not force_select and get_setting("playback.auto_play") == "true"
-
-    if auto_play:
-        ordered = sorted_src
-    else:
-        source = _select_source(sorted_src, cached, meta.title)
-        if source is None:
-            progress.close()
-            xbmcplugin.setResolvedUrl(handle, False, xbmcgui.ListItem())
-            return
-        ordered = [source]
-
-    outcome = _try_sources(
-        ordered,
-        cached,
-        item_type,
-        tmdb_id,
-        handle,
-        season,
-        episode,
-        meta.title,
-        progress,
-        listItem,
-    )
-    if outcome == "cancelled":
-        _fail("Cancelled")
-    elif outcome == "exhausted":
-        _fail(f"All {len(ordered)} sources failed for {meta.title}.")
-
-
-def _select_source(
-    sources: list[SourceResult],
-    cached: set[str],
-    title: str = "",
-) -> SourceResult | None:
-    labels: list[str] = []
-    for s in sources:
-        h = s.get("hash", "").lower()
-        is_cached = h in cached
-        tag = "[Cached] " if is_cached else ""
-        package = s.get("package")
-        if package == "show":
-            tag += "[Show Pack] "
-        elif package == "season":
-            tag += "[Pack] "
-        quality = s.get("quality", "?")
-        size = s.get("size")
-        size_str = f"  {size:.1f} GB"
-        seeders = s.get("seeders")
-        seed_str = f"  Seeders: {seeders}" if seeders and not is_cached else ""
-        name = (s.get("name") or "")[:55]
-        labels.append(f"{quality}{size_str}{seed_str}  {name} - {tag}")
-
-    idx = xbmcgui.Dialog().select(f"Sources - {title}", list(labels))
-    if idx < 0:
-        return None
-    return sources[idx]
+PlayerSvc = Player()

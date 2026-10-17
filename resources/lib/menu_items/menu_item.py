@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
 from typing import Any
-from typing_extensions import cast
+
 import xbmc
 import xbmcgui
-
 from services.tmdb import Tmdb
+from typing_extensions import cast
+
 
 class MenuItem(ABC):
     @property
@@ -107,5 +108,3 @@ class MenuItem(ABC):
                 )
             )
         return actors
-
-
